@@ -19,6 +19,9 @@ from .claims import (
     parse_nras_response,
 )
 
+# Collateral containers (for cache-aware callers)
+from .collateral import GpuCollateral, GpuCollateralRefs
+
 # Fetching (NRAS remote attestation)
 from .fetch import NRAS_GPU_ATTEST_URL, NRAS_JWKS_URL, attest_gpu, fetch_nras_jwks
 
@@ -43,7 +46,13 @@ from .policy import AttestationPolicy, PolicyValidationError, validate_gpu_with_
 from .token_verification import TokenVerificationError, verify_nras_response
 
 # High-level verification functions
-from .verify import verify_gpu_attestation, verify_gpu_evidence
+from .verify import (
+    MODE_LOCAL,
+    MODE_REMOTE,
+    get_collateral_refs,
+    verify_gpu_attestation,
+    verify_gpu_evidence,
+)
 
 __version__ = "0.1.0"
 __author__ = "Isaac Matthews"
@@ -76,8 +85,14 @@ __all__ = [
     "PolicyValidationError",
     "validate_gpu_with_policy",
     # Verification
+    "MODE_LOCAL",
+    "MODE_REMOTE",
     "verify_gpu_attestation",
     "verify_gpu_evidence",
+    # Collateral / caching
+    "GpuCollateral",
+    "GpuCollateralRefs",
+    "get_collateral_refs",
     # Token verification
     "TokenVerificationError",
     "verify_nras_response",

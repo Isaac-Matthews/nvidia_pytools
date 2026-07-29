@@ -13,6 +13,9 @@ setup(
         "requests>=2.25.0",
         "cryptography>=39.0.0",
         "PyJWT[crypto]>=2.4.0",
+        "lxml>=4.9.0",
+        "signxml>=3.0.0",
+        "asn1crypto>=1.5.0",
     ],
     entry_points={
         "console_scripts": [

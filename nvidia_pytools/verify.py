@@ -1,14 +1,14 @@
 # Copyright 2025 Hewlett Packard Enterprise Development LP.
 # SPDX-License-Identifier: MIT
 #
-# GPU attestation verification - High-level verification for NVIDIA GPU evidence.
+# GPU attestation verification — shared entry points and envelope parsing.
 
 """
 High-level GPU attestation verification.
 
 This module provides the primary entry points for verifying NVIDIA GPU
-attestation evidence, either via NRAS remote attestation or (future)
-local verification.
+attestation evidence. It handles envelope parsing and dispatches to either
+remote (NRAS) or local verification based on the mode parameter.
 """
 
 import argparse
@@ -18,20 +18,19 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import nvidia_logging
-from .claims import (
-    GpuClaims,
-    extract_detached_claims,
-    extract_overall_claims,
-    parse_nras_response,
-)
-from .fetch import attest_gpu
-from .policy import AttestationPolicy, PolicyValidationError, validate_gpu_with_policy
-from .token_verification import TokenVerificationError, verify_nras_response
+from .claims import GpuClaims
+from .collateral import GpuCollateral, GpuCollateralRefs
+from .policy import AttestationPolicy, PolicyValidationError
+from .remote import remote_verify
 
 logger = nvidia_logging.get_logger(__name__)
 
 # Supported GPU architectures
 SUPPORTED_GPU_ARCHITECTURES = ["HOPPER", "BLACKWELL"]
+
+# Verification modes
+MODE_REMOTE = "remote"
+MODE_LOCAL = "local"
 
 
 def verify_gpu_evidence(
@@ -39,22 +38,28 @@ def verify_gpu_evidence(
     device_index: int = 0,
     policy: Optional[AttestationPolicy] = None,
     expected_nonce: Optional[str] = None,
+    mode: str = MODE_REMOTE,
+    collateral: Optional[GpuCollateral] = None,
 ) -> Tuple[bool, Optional[GpuClaims], Optional[str]]:
     """
-    Verify a single GPU's attestation evidence via NRAS and optionally validate
-    against a policy.
+    Verify a single GPU's attestation evidence.
 
     This is the primary entry point for GPU attestation verification.
+    Parses the evidence envelope and dispatches to remote (NRAS) or local
+    verification based on the mode parameter.
 
     Args:
         gpu_evidence_b64: Base64-encoded GPU attestation evidence envelope
             (JSON containing arch, certificate, evidence, nonce)
-        device_index: GPU device index
+        device_index: GPU device index (0-based)
         policy: Optional AttestationPolicy to validate claims against
         expected_nonce: Optional nonce that was issued to the GPU agent.
             If provided, the nonce in the evidence envelope must match.
-            If not provided, the nonce from the evidence is returned in
-            claims.raw_overall_claims["eat_nonce"] for external verification.
+        mode: Verification mode — "remote" (NRAS) or "local"
+        collateral: Optional pre-fetched collateral (local mode only). RIMs
+            present in ``collateral.rims`` are used as-is; any that are missing
+            are fetched from the RIM service and stored back into the object so
+            the caller can persist them. Ignored in remote mode.
 
     Returns:
         Tuple of (is_verified, claims, error_message):
@@ -65,44 +70,17 @@ def verify_gpu_evidence(
     nvidia_logging.log_function_entry("verify_gpu_evidence", device_index=device_index)
     nvidia_logging.log_section_header("GPU ATTESTATION VERIFICATION")
 
-    # Step 1: Decode the outer base64 envelope
-    try:
-        gpu_envelope_raw = base64.b64decode(gpu_evidence_b64)
-    except Exception as e:
-        return False, None, f"GPU {device_index}: failed to decode evidence: {e}"
+    # Step 1: Parse the evidence envelope (shared for both modes)
+    envelope, error = _parse_evidence_envelope(gpu_evidence_b64, device_index)
+    if error:
+        return False, None, error
 
-    if len(gpu_envelope_raw) == 0:
-        return False, None, f"GPU {device_index}: empty evidence"
+    arch = envelope["arch"]
+    certificate = envelope["certificate"]
+    evidence = envelope["evidence"]
+    nonce = envelope["nonce"]
 
-    # Step 2: Parse the JSON envelope
-    try:
-        gpu_envelope = json.loads(gpu_envelope_raw)
-    except json.JSONDecodeError as e:
-        return False, None, f"GPU {device_index}: invalid evidence JSON: {e}"
-
-    # Step 3: Extract and validate required fields
-    arch = gpu_envelope.get("arch")
-    certificate = gpu_envelope.get("certificate")
-    evidence = gpu_envelope.get("evidence")
-    nonce = gpu_envelope.get("nonce")
-
-    missing_fields = [
-        k
-        for k in ["arch", "certificate", "evidence", "nonce"]
-        if not gpu_envelope.get(k)
-    ]
-    if missing_fields:
-        return False, None, f"GPU {device_index}: missing fields: {missing_fields}"
-
-    # Step 4: Validate architecture
-    if arch not in SUPPORTED_GPU_ARCHITECTURES:
-        return (
-            False,
-            None,
-            f"GPU {device_index}: unsupported architecture '{arch}'",
-        )
-
-    # Step 5: Verify nonce matches issued nonce (if expected_nonce is provided)
+    # Step 2: Verify nonce matches expected (if provided)
     if expected_nonce is not None:
         if nonce.lower() != expected_nonce.lower():
             return (
@@ -112,62 +90,33 @@ def verify_gpu_evidence(
             )
         nvidia_logging.log_verification_step("Nonce freshness", "PASS", log=logger)
 
-    # Step 6: Call NRAS for remote attestation
-    logger.info(
-        f"GPU {device_index}: calling NRAS for remote attestation (arch={arch})"
-    )
-
-    try:
-        nras_response = attest_gpu(
+    # Step 3: Dispatch to verification backend
+    if mode == MODE_REMOTE:
+        ok, claims, error = remote_verify(
             nonce=nonce,
             arch=arch,
-            evidence_list=[{"evidence": evidence, "certificate": certificate}],
+            evidence=evidence,
+            certificate=certificate,
+            device_index=device_index,
         )
-    except ValueError as e:
-        return False, None, f"GPU {device_index}: {e}"
-    except Exception as e:
-        return False, None, f"GPU {device_index}: NRAS error: {e}"
+    elif mode == MODE_LOCAL:
+        from .local import local_verify
 
-    # Step 6: Verify NRAS token signatures, digests, and nonce
-    try:
-        verify_nras_response(nras_response, nonce)
-    except TokenVerificationError as e:
-        nvidia_logging.log_verification_step(
-            "NRAS token verification", "FAIL", str(e), log=logger
+        ok, claims, error = local_verify(
+            nonce=nonce,
+            arch=arch,
+            evidence=evidence,
+            certificate=certificate,
+            device_index=device_index,
+            collateral=collateral,
         )
-        return False, None, f"GPU {device_index}: token verification failed: {e}"
+    else:
+        return False, None, f"GPU {device_index}: unknown verification mode '{mode}'"
 
-    # Step 7: Parse claims
-    try:
-        claims = extract_detached_claims(nras_response, device_index)
-    except ValueError as e:
-        return (
-            False,
-            None,
-            f"GPU {device_index}: failed to parse NRAS claims: {e}",
-        )
+    if claims is None:
+        return False, None, error
 
-    # Log all claims to debug
-    logger.debug(f"=== GPU {device_index} NRAS Overall Claims ===")
-    for k, v in claims.raw_overall_claims.items():
-        logger.debug(f"  GPU {device_index} | {k}: {v}")
-    logger.debug(f"=== GPU {device_index} NRAS Detached Claims ===")
-    for k, v in claims.raw_claims.items():
-        logger.debug(f"  GPU {device_index} | {k}: {v}")
-    logger.debug(f"=== End GPU {device_index} NRAS Claims ===")
-
-    # Step 8: Check overall result
-    if claims.overall_att_result is not True:
-        nvidia_logging.log_verification_step("Overall attestation", "FAIL", log=logger)
-        return (
-            False,
-            claims,
-            f"GPU {device_index}: NRAS attestation result is false",
-        )
-
-    nvidia_logging.log_verification_step("NRAS remote attestation", "PASS", log=logger)
-
-    # Step 9: Optional policy validation
+    # Step 4: Policy validation
     if policy is not None:
         try:
             policy.validate_claims(claims)
@@ -181,16 +130,121 @@ def verify_gpu_evidence(
                 f"GPU {device_index}: policy validation failed: {e}",
             )
         nvidia_logging.log_verification_step("Policy validation", "PASS", log=logger)
+        logger.info(f"GPU {device_index} ({arch}): verification successful (policy)")
+        nvidia_logging.log_function_exit("verify_gpu_evidence", "verified")
+        return True, claims, None
+
+    if not ok:
+        return False, claims, error
 
     logger.info(f"GPU {device_index} ({arch}): verification successful")
     nvidia_logging.log_function_exit("verify_gpu_evidence", "verified")
     return True, claims, None
 
 
+def _parse_evidence_envelope(
+    gpu_evidence_b64: str, device_index: int
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """
+    Parse and validate the GPU evidence envelope (shared logic).
+
+    Returns:
+        Tuple of (envelope_dict, error_message). On success error is None.
+    """
+    # Decode outer base64
+    try:
+        gpu_envelope_raw = base64.b64decode(gpu_evidence_b64)
+    except Exception as e:
+        return None, f"GPU {device_index}: failed to decode evidence: {e}"
+
+    if len(gpu_envelope_raw) == 0:
+        return None, f"GPU {device_index}: empty evidence"
+
+    # Parse JSON
+    try:
+        gpu_envelope = json.loads(gpu_envelope_raw)
+    except json.JSONDecodeError as e:
+        return None, f"GPU {device_index}: invalid evidence JSON: {e}"
+
+    # Validate required fields
+    missing_fields = [
+        k
+        for k in ["arch", "certificate", "evidence", "nonce"]
+        if not gpu_envelope.get(k)
+    ]
+    if missing_fields:
+        return None, f"GPU {device_index}: missing fields: {missing_fields}"
+
+    # Validate architecture
+    arch = gpu_envelope["arch"]
+    if arch not in SUPPORTED_GPU_ARCHITECTURES:
+        return None, f"GPU {device_index}: unsupported architecture '{arch}'"
+
+    return gpu_envelope, None
+
+
+def get_collateral_refs(
+    gpu_evidence_b64: str, device_index: int = 0
+) -> GpuCollateralRefs:
+    """
+    Parse evidence far enough to determine which collateral is required.
+
+    This lets a caller (e.g. an attestation service with a shared cache) look
+    up the correct RIMs from its cache before invoking local verification, then
+    pass any cached collateral into ``verify_gpu_evidence(..., collateral=...)``.
+
+    Only the evidence envelope and the SPDM attestation report are parsed here;
+    no signatures, certificates, RIMs, or measurements are verified. The full
+    checks still run inside ``verify_gpu_evidence`` / ``local_verify``.
+
+    Args:
+        gpu_evidence_b64: Base64-encoded GPU attestation evidence envelope
+        device_index: GPU device index (0-based), used for error messages
+
+    Returns:
+        GpuCollateralRefs with the architecture and the driver/VBIOS RIM IDs
+
+    Raises:
+        ValueError: If the envelope or attestation report cannot be parsed
+    """
+    envelope, error = _parse_evidence_envelope(gpu_evidence_b64, device_index)
+    if error:
+        raise ValueError(error)
+
+    # Local-only imports (heavy deps: cryptography/lxml). Kept lazy so remote
+    # verification does not require them.
+    from .local.report import ReportParseError, parse_attestation_report
+    from .local.rim import construct_driver_rim_id, construct_vbios_rim_id
+
+    arch = envelope["arch"]
+    try:
+        report = parse_attestation_report(envelope["evidence"], envelope["certificate"])
+    except ReportParseError as e:
+        raise ValueError(f"GPU {device_index}: report parse error: {e}")
+
+    opaque = report.opaque_data
+    driver_rim_id = construct_driver_rim_id(
+        arch, opaque.driver_version or "", opaque.chip_info or None
+    )
+    vbios_rim_id = construct_vbios_rim_id(
+        opaque.project or "",
+        opaque.project_sku or "",
+        opaque.chip_sku or "",
+        opaque.vbios_version or "",
+    )
+
+    return GpuCollateralRefs(
+        arch=arch,
+        driver_rim_id=driver_rim_id,
+        vbios_rim_id=vbios_rim_id,
+    )
+
+
 def verify_gpu_attestation(
     gpu_evidence_list: List[Dict[str, Any]],
     policy: Optional[AttestationPolicy] = None,
     expected_nonce: Optional[str] = None,
+    mode: str = MODE_REMOTE,
 ) -> Tuple[bool, List[Optional[GpuClaims]], Optional[str]]:
     """
     Verify multiple GPUs' attestation evidence.
@@ -201,6 +255,7 @@ def verify_gpu_attestation(
         policy: Optional AttestationPolicy for claims validation
         expected_nonce: Optional nonce that was issued to the GPU agent.
             If provided, each evidence envelope's nonce must match.
+        mode: Verification mode — "remote" (NRAS) or "local"
 
     Returns:
         Tuple of (all_verified, claims_list, first_error):
@@ -224,6 +279,7 @@ def verify_gpu_attestation(
             device_index=device_index,
             policy=policy,
             expected_nonce=expected_nonce,
+            mode=mode,
         )
 
         claims_list.append(claims)
@@ -235,13 +291,20 @@ def verify_gpu_attestation(
 
 
 def main():
-    """CLI entry point for gpu-verify."""
+    """CLI entry point for nvidia-verify."""
     parser = argparse.ArgumentParser(
-        description="Verify NVIDIA GPU attestation evidence via NRAS"
+        description="Verify NVIDIA GPU attestation evidence"
     )
     parser.add_argument(
         "evidence_file",
         help="Path to file containing base64-encoded GPU evidence envelope",
+    )
+    parser.add_argument(
+        "--mode",
+        "-m",
+        choices=[MODE_REMOTE, MODE_LOCAL],
+        default=MODE_REMOTE,
+        help="Verification mode: 'remote' (NRAS) or 'local' (default: remote)",
     )
     parser.add_argument(
         "--policy",
@@ -274,6 +337,7 @@ def main():
         device_index=0,
         policy=policy,
         expected_nonce=args.nonce,
+        mode=args.mode,
     )
 
     if ok:
